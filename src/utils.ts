@@ -6,10 +6,15 @@ import readline from 'node:readline';
 import { fileURLToPath, URL } from 'node:url';
 import { SpotifyApi } from '@spotify/web-api-ts-sdk';
 import open from 'open';
+import { isOpSecretReference, resolveOpSecrets } from './onepassword.js';
 import { getSpotifyRequestToken } from './request-context.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const CONFIG_FILE = path.join(__dirname, '../spotify-config.json');
+const DEFAULT_CONFIG_FILE = path.join(__dirname, '../spotify-config.json');
+
+function getConfigFile(): string {
+  return process.env.SPOTIFY_CONFIG_FILE || DEFAULT_CONFIG_FILE;
+}
 
 /**
  * The full scope set the tool surface actually needs. Used by the local
@@ -57,26 +62,62 @@ export interface SpotifyConfig {
   clientId: string;
   clientSecret: string;
   redirectUri: string;
+  onePasswordAccount?: string;
   accessToken?: string;
   refreshToken?: string;
   expiresAt?: number; // Unix timestamp in milliseconds
 }
 
-export function loadSpotifyConfig(): SpotifyConfig {
-  if (!fs.existsSync(CONFIG_FILE)) {
+const SECRET_CONFIG_FIELDS = [
+  'clientId',
+  'clientSecret',
+  'redirectUri',
+  'accessToken',
+  'refreshToken',
+] as const;
+
+type SecretConfigField = (typeof SECRET_CONFIG_FIELDS)[number];
+
+const configSecretReferences = new WeakMap<
+  SpotifyConfig,
+  Partial<Record<SecretConfigField, string>>
+>();
+
+const CLIENT_CREDENTIAL_FIELDS = new Set<SecretConfigField>([
+  'clientId',
+  'clientSecret',
+]);
+
+export interface LoadSpotifyConfigOptions {
+  /**
+   * When false, defer resolving op:// references on clientId/clientSecret until
+   * a flow actually needs them (auth, token refresh, or client credentials).
+   * Avoids prompting 1Password on every process start while a valid user
+   * accessToken is already available.
+   */
+  resolveClientCredentials?: boolean;
+}
+
+export function loadSpotifyConfig(
+  options: LoadSpotifyConfigOptions = {},
+): SpotifyConfig {
+  const { resolveClientCredentials = true } = options;
+
+  const configFile = getConfigFile();
+  if (!fs.existsSync(configFile)) {
     throw new Error(
-      `Spotify configuration file not found at ${CONFIG_FILE}. Please create one with clientId, clientSecret, and redirectUri.`,
+      `Spotify configuration file not found at ${configFile}. Please create one with clientId, clientSecret, and redirectUri.`,
     );
   }
 
+  let config: SpotifyConfig;
   try {
-    const config = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+    config = JSON.parse(fs.readFileSync(configFile, 'utf8'));
     if (!(config.clientId && config.clientSecret && config.redirectUri)) {
       throw new Error(
         'Spotify configuration must include clientId, clientSecret, and redirectUri.',
       );
     }
-    return config;
   } catch (error) {
     throw new Error(
       `Failed to parse Spotify configuration: ${
@@ -84,6 +125,35 @@ export function loadSpotifyConfig(): SpotifyConfig {
       }`,
     );
   }
+
+  const refs: Partial<Record<SecretConfigField, string>> = {};
+  const toResolve: [SecretConfigField, string][] = [];
+  for (const field of SECRET_CONFIG_FIELDS) {
+    const value = config[field];
+    if (isOpSecretReference(value)) {
+      refs[field] = value;
+      if (resolveClientCredentials || !CLIENT_CREDENTIAL_FIELDS.has(field)) {
+        toResolve.push([field, value]);
+      }
+    }
+  }
+
+  if (toResolve.length > 0) {
+    const account = config.onePasswordAccount ?? process.env.OP_ACCOUNT;
+    const resolved = resolveOpSecrets(
+      toResolve.map(([, ref]) => ref),
+      account,
+    );
+    for (const [field, ref] of toResolve) {
+      config[field] = resolved.get(ref) as string;
+    }
+  }
+
+  if (Object.keys(refs).length > 0) {
+    configSecretReferences.set(config, refs);
+  }
+
+  return config;
 }
 
 function errorCode(error: unknown): string | undefined {
@@ -141,7 +211,9 @@ export function writeFileAtomic(file: string, data: string): void {
 }
 
 export function saveSpotifyConfig(config: SpotifyConfig): void {
-  writeFileAtomic(CONFIG_FILE, JSON.stringify(config, null, 2));
+  const refs = configSecretReferences.get(config);
+  const toWrite: SpotifyConfig = refs ? { ...config, ...refs } : config;
+  writeFileAtomic(getConfigFile(), JSON.stringify(toWrite, null, 2));
 }
 
 let cachedSpotifyApi: SpotifyApi | null = null;
@@ -204,7 +276,9 @@ export async function spotifyFetch<T = unknown>(
   // In HTTP auth mode (MCP_AUTH=spotify) the client supplies a fresh access
   // token per request; prefer it over the config-file flow.
   const bearerToken = getSpotifyRequestToken();
-  let config = bearerToken ? null : loadSpotifyConfig();
+  let config = bearerToken
+    ? null
+    : loadSpotifyConfig({ resolveClientCredentials: false });
   if (config && needsRefresh(config, 0)) {
     config = await refreshSpotifyConfig(0);
   }
@@ -305,7 +379,7 @@ export async function createSpotifyApi(): Promise<SpotifyApi> {
   }
 
   const refreshBufferMs = 5 * 60 * 1000;
-  let config = loadSpotifyConfig();
+  let config = loadSpotifyConfig({ resolveClientCredentials: false });
   if (needsRefresh(config, refreshBufferMs)) {
     try {
       config = await refreshSpotifyConfig(refreshBufferMs);
@@ -332,12 +406,21 @@ export async function createSpotifyApi(): Promise<SpotifyApi> {
       refresh_token: config.refreshToken,
     };
 
-    cachedSpotifyApi = SpotifyApi.withAccessToken(config.clientId, accessToken);
+    const clientId = isOpSecretReference(config.clientId)
+      ? 'oauth'
+      : config.clientId;
+    cachedSpotifyApi = SpotifyApi.withAccessToken(clientId, accessToken);
     cachedAccessToken = config.accessToken;
     return cachedSpotifyApi;
   }
 
   // Fallback to client credentials if no user tokens available
+  if (
+    isOpSecretReference(config.clientId) ||
+    isOpSecretReference(config.clientSecret)
+  ) {
+    config = loadSpotifyConfig();
+  }
   cachedSpotifyApi = SpotifyApi.withClientCredentials(
     config.clientId,
     config.clientSecret,

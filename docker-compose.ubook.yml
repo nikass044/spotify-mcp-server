@@ -1,0 +1,29 @@
+services:
+  spotify-mcp:
+    image: spotify-mcp-server:latest
+    build: .
+    container_name: spotify-mcp
+    restart: unless-stopped
+    user: "1000:1000"
+    environment:
+      MCP_TRANSPORT: http
+      MCP_HTTP_HOST: 0.0.0.0
+      MCP_HTTP_PORT: "3000"
+      MCP_AUTH: ""
+      SPOTIFY_CONFIG_FILE: /app/config/spotify-config.json
+    ports:
+      - "100.96.74.71:3000:3000"
+    volumes:
+      - ./config:/app/config
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/mcp',{method:'POST',headers:{'Content-Type':'application/json',Accept:'application/json, text/event-stream'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'healthcheck',version:'1.0.0'}}})}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
